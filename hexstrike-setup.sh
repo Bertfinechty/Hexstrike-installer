@@ -154,9 +154,39 @@ else
 fi
 DK="${PFX}docker"
 
+# Compose: detect, else offer to install it (independent of the engine install,
+# since the engine may already have been present without Compose).
 if   $DK compose version >/dev/null 2>&1; then COMPOSE="$DK compose"
 elif have docker-compose;                  then COMPOSE="${PFX}docker-compose"
-else die "Docker Compose not found. Install it: sudo apt install -y docker-compose-plugin (or docker-compose)."; fi
+else
+  warn "Docker Compose is not installed."
+  ask "Install Docker Compose now?" Y || die "Docker Compose is required — install it and re-run."
+  case "$(pkg_mgr)" in
+    apt)
+      # 1) Official plugin via apt (works only if Docker's repo is configured).
+      $SUDO apt-get install -y docker-compose-plugin 2>/dev/null || true
+      # 2) If still missing, drop the Compose v2 plugin binary system-wide
+      #    (/usr/local/lib/... so it's found whether docker runs as you or via sudo).
+      if ! $DK compose version >/dev/null 2>&1; then
+        info "Fetching the Docker Compose v2 plugin binary..."
+        $SUDO mkdir -p /usr/local/lib/docker/cli-plugins
+        $SUDO curl -fSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-$(uname -m)" \
+          -o /usr/local/lib/docker/cli-plugins/docker-compose \
+          && $SUDO chmod +x /usr/local/lib/docker/cli-plugins/docker-compose \
+          || warn "Couldn't fetch the plugin binary (network?)."
+      fi
+      # 3) Last resort: the distro's standalone docker-compose (v1).
+      if ! $DK compose version >/dev/null 2>&1 && ! have docker-compose; then
+        $SUDO apt-get install -y docker-compose 2>/dev/null || true
+      fi
+      ;;
+    brew) die "On macOS, Docker Desktop includes Compose — install/start it and re-run." ;;
+    none) die "No package manager available to install Compose. Install docker-compose-plugin manually and re-run." ;;
+  esac
+  if   $DK compose version >/dev/null 2>&1; then COMPOSE="$DK compose"
+  elif have docker-compose;                  then COMPOSE="${PFX}docker-compose"
+  else die "Couldn't install Docker Compose automatically. Install docker-compose-plugin or docker-compose and re-run."; fi
+fi
 ok "Docker + Compose ready ($COMPOSE)."
 
 # ===========================================================================
