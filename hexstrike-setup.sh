@@ -115,22 +115,48 @@ info "Platform: $OS"
 # ---------------------------------------------------------------------------
 # Prerequisites
 # ---------------------------------------------------------------------------
-have git || die "git is required. Install it and re-run (macOS: xcode-select --install ; Debian/Kali: sudo apt install -y git)."
-ok "git found."
+info "Checking requirements (I'll offer to install anything missing)..."
+ensure_pkg git  git  git
+ensure_pkg curl curl curl
 
+# --- Docker engine + Compose (special: needs daemon + group handling) ---
 if ! have docker; then
   warn "Docker is not installed."
-  case "$OS" in
-    macos)  warn "Get Docker Desktop: https://www.docker.com/products/docker-desktop/" ;;
-    debian) warn "Install: sudo apt update && sudo apt install -y docker.io docker-compose-plugin" ;;
-    *)      warn "Install Docker Engine: https://docs.docker.com/engine/install/" ;;
+  ask "Install Docker Engine + Compose now?" Y || die "Docker is required — install it and re-run."
+  case "$(pkg_mgr)" in
+    apt)
+      apt_get docker.io
+      # Compose: plugin if available, else the standalone v1 command.
+      $SUDO apt-get install -y docker-compose-plugin 2>/dev/null \
+        || $SUDO apt-get install -y docker-compose 2>/dev/null || true
+      $SUDO systemctl enable --now docker 2>/dev/null || true
+      ;;
+    brew) die "On macOS, install Docker Desktop (https://www.docker.com/products/docker-desktop/), start it, then re-run." ;;
+    none) die "No package manager available. Install Docker manually (https://docs.docker.com/engine/install/) and re-run." ;;
   esac
-  die "Install Docker, then re-run."
+  have docker || die "Docker still not found after install."
+  ok "Docker installed."
 fi
-docker info >/dev/null 2>&1 || die "Docker daemon not reachable. Start Docker and re-run."
-if   docker compose version >/dev/null 2>&1; then COMPOSE="docker compose"
-elif have docker-compose;            then COMPOSE="docker-compose"
-else die "Docker Compose not found (Debian/Kali: sudo apt install -y docker-compose-plugin)."; fi
+
+# Daemon reachable without sudo? Otherwise fall back to sudo for this run.
+PFX=""
+if docker info >/dev/null 2>&1; then
+  PFX=""
+elif sudo docker info >/dev/null 2>&1; then
+  warn "Your user isn't in the 'docker' group, so Docker needs sudo."
+  if ask "Add $USER to the docker group now (takes effect after you log out/in)?" Y; then
+    $SUDO usermod -aG docker "$USER" 2>/dev/null || true
+    warn "Added — but it only applies to NEW logins. Using sudo for Docker this run."
+  fi
+  PFX="sudo "
+else
+  die "Docker daemon not reachable even with sudo. Start it: sudo systemctl start docker"
+fi
+DK="${PFX}docker"
+
+if   $DK compose version >/dev/null 2>&1; then COMPOSE="$DK compose"
+elif have docker-compose;                  then COMPOSE="${PFX}docker-compose"
+else die "Docker Compose not found. Install it: sudo apt install -y docker-compose-plugin (or docker-compose)."; fi
 ok "Docker + Compose ready ($COMPOSE)."
 
 # ===========================================================================
@@ -247,7 +273,7 @@ hr
 if ask "Build the image and start the server now (first build is slow)?" Y; then
   ( cd "$INSTALL_DIR" && $COMPOSE -f docker-compose.hexstrike.yml build && $COMPOSE -f docker-compose.hexstrike.yml up -d )
   sleep 2
-  if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
+  if $DK ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
     ok "HexStrike is running on ${BIND_ADDR}:${HEXSTRIKE_PORT}"
   else
     warn "Container not running. Logs:"
@@ -276,7 +302,17 @@ if ask "Wire up a local Ollama model to drive HexStrike (via ollmcp)?" Y; then
 
   # Bridge venv (hexstrike_mcp.py needs only requests + mcp).
   if ask "Create the bridge virtualenv and install its deps?" Y; then
-    python3 -m venv "$BRIDGE_VENV"
+    ensure_pkg python3 Python3 python3
+    # venv creation needs python3-venv (+ ensurepip) on Debian/Ubuntu.
+    if ! python3 -m venv "$BRIDGE_VENV" 2>/dev/null; then
+      warn "python3 venv support is missing."
+      if [ "$(pkg_mgr)" = "apt" ] && ask "Install python3-venv and python3-pip now?" Y; then
+        apt_get python3-venv python3-pip
+        rm -rf "$BRIDGE_VENV"; python3 -m venv "$BRIDGE_VENV"
+      else
+        die "Need python3-venv to build the bridge. Install it and re-run."
+      fi
+    fi
     "$BRIDGE_VENV/bin/python" -m pip install --quiet --upgrade pip
     # Pin mcp<2: hexstrike_mcp.py uses the v1 'mcp.server.fastmcp' API, which
     # mcp 2.x removed (renamed to MCPServer). mcp>=1.0.0 would grab 2.x and the
@@ -289,14 +325,26 @@ if ask "Wire up a local Ollama model to drive HexStrike (via ollmcp)?" Y; then
   if have ollmcp; then
     ok "ollmcp already installed."
   elif ask "Install ollmcp (the Ollama MCP host)?" Y; then
-    if   have uv;   then uv tool install ollmcp || uv tool upgrade ollmcp || true
-    elif have pipx; then pipx install ollmcp
+    if have uv; then
+      uv tool install ollmcp || uv tool upgrade ollmcp || true
+    elif have pipx; then
+      pipx install ollmcp || true
     else
-      python3 -m pip install --user ollmcp 2>/dev/null \
-        || python3 -m pip install --user --break-system-packages ollmcp \
-        || warn "Couldn't install ollmcp automatically. Try: brew install uv && uv tool install ollmcp"
+      # No uv/pipx — offer to install pipx (cleanest), else fall back to pip --user.
+      if ask "Install pipx first (recommended, avoids polluting system Python)?" Y; then
+        case "$(pkg_mgr)" in
+          apt)  apt_get pipx ;;
+          brew) brew install pipx ;;
+        esac
+        have pipx && { pipx ensurepath >/dev/null 2>&1 || true; pipx install ollmcp || true; }
+      fi
+      if ! have ollmcp; then
+        python3 -m pip install --user ollmcp 2>/dev/null \
+          || python3 -m pip install --user --break-system-packages ollmcp 2>/dev/null \
+          || warn "Couldn't install ollmcp automatically. Try: $SUDO apt install -y pipx && pipx install ollmcp"
+      fi
     fi
-    have ollmcp || warn "ollmcp may be in ~/.local/bin (not on PATH yet). Run: uv tool update-shell, then open a new terminal."
+    have ollmcp || warn "ollmcp is likely in ~/.local/bin (not on PATH yet). Run: pipx ensurepath (or: uv tool update-shell), then open a new terminal. The launcher also searches there."
   fi
 
   # MCP server config + launcher.
