@@ -1,95 +1,137 @@
 # hexstrike-installer
 
-One-click, Docker-based installer for [HexStrike AI](https://github.com/0x4m4/hexstrike-ai), in the same style as `pentagi-installer`. Targets macOS and Debian/Kali.
+One-file, interactive installer for [HexStrike AI](https://github.com/0x4m4/hexstrike-ai) on **Linux or macOS**. Companion to `pentagi-installer`.
 
-HexStrike is an MCP server that exposes 150+ security tools to an AI client (Claude Desktop, Cursor, VS Code, etc.). The official `0x4m4/hexstrike-ai` repo ships **no Dockerfile** — it's a plain Python app. This installer therefore **generates its own Dockerfile + docker-compose from the real source and builds locally**. No third-party image is pulled, so there's nothing to hit Docker Hub's anonymous pull rate-limit (the `429 Too Many Requests` you'll see if you pull an image behind Tor, a VPN, or shared NAT). The server runs **bound to `127.0.0.1` only** on the host.
+`hexstrike-setup.sh` builds the HexStrike tool server in Docker (localhost-bound) and optionally wires a **local Ollama model** to drive it through `ollmcp`. It asks `[Y/n]` before every step.
 
-### Toolset
-
-The Dockerfile base is chosen by `HEXSTRIKE_TOOLSET`:
-
-- `minimal` (default) — `python:3.12-slim` plus a small common toolset (nmap, nikto, hydra, john, whatweb). Small and fast; most of the 150+ tools are absent.
-- `kali` — `kalilinux/kali-rolling` + `kali-tools-top10`. Large download, but the real toolset HexStrike expects. Since you already run Kali, this is the one to use for real work: `HEXSTRIKE_TOOLSET=kali ./install-hexstrike.sh`.
+```bash
+chmod +x hexstrike-setup.sh
+./hexstrike-setup.sh
+```
 
 ## ⚠️ Security warning — read before running
 
-The HexStrike server has critical, publicly reported vulnerabilities with **no confirmed upstream fix**:
+The HexStrike server has critical, publicly reported, **unfixed** vulnerabilities:
 
 | CVE | Severity | Issue |
 |---|---|---|
-| CVE-2025-35028 | 9.1 (Critical) | Command injection → remote code execution **as root** on the server host |
+| CVE-2025-35028 | 9.1 (Critical) | Command injection → remote code execution **as root** |
 | CVE-2026-90619 | High | Command injection in the execute endpoint |
 | CVE-2026-90620 | Medium | Missing authentication on the command endpoint |
 
-Because anyone who can reach the port effectively gets root on the host, this installer:
+Anyone who can reach the port effectively gets root on the host. The installer therefore maps the container to **`127.0.0.1` only** — never your LAN. **Run it inside a throwaway VM you control** (e.g. a Kali guest), against **authorized targets only**. For remote access use a tunnel:
 
-- binds the container to `127.0.0.1` only — never `0.0.0.0` or your LAN;
-- sets `--restart unless-stopped` so it survives reboots but stays local.
-
-**Run it only inside a throwaway VM you control** (e.g. a Kali guest in Parallels). Do not expose port 8888 to your network or the internet. For remote access use an SSH tunnel:
-
-```
+```bash
 ssh -L 8888:127.0.0.1:8888 you@your-vm
 ```
 
-Authorized testing only — stay in scope.
+## How it fits together
 
-## Requirements
+HexStrike is **not** autonomous like PentAGI. PentAGI has its own agents that call an LLM; HexStrike is just a tool server with no LLM inside. The "AI" is whatever **MCP client** connects. To drive it with your Ollama box we add an MCP host (`ollmcp`) in the middle:
 
-- Docker (Docker Desktop on macOS; `docker.io` on Debian/Kali)
-- git
-- Python 3 on the **client** side, for the MCP bridge (`hexstrike_mcp.py`)
-
-## Usage
-
-```bash
-chmod +x install-hexstrike.sh
-./install-hexstrike.sh
+```
+Ollama model (e.g. qwen2.5:7b on a LAN box)
+      ▲  tool-calling over HTTP
+      │
+   ollmcp            ← MCP host: picks the model, launches the bridge
+      │  stdio
+      ▼
+hexstrike_mcp.py     ← bridge, in its own venv (requests + mcp<2)
+      │  REST
+      ▼
+HexStrike server     ← Docker container, 127.0.0.1:8888
 ```
 
-### Options (environment variables)
+## What the script does
+
+1. Confirms the security caveat.
+2. Detects macOS vs Debian/Kali/Linux; checks git + Docker/Compose.
+3. Clones/updates the source.
+4. Lets you pick a toolset (see below) and writes a generated `Dockerfile.hexstrike` + `docker-compose.hexstrike.yml` — **no third-party image is pulled**.
+5. Builds from source and starts the container, bound to localhost.
+6. (Optional) Wires Ollama: asks for the Ollama URL + model, makes the bridge venv, installs `ollmcp`, writes the MCP config and a `~/run-hexstrike-ai.sh` launcher.
+7. Offers to launch a session.
+
+### Toolset (`HEXSTRIKE_TOOLSET`)
+
+- `minimal` (default) — `python:3.12-slim` + a few common tools (nmap, nikto-where-available, hydra, john). Small/fast; most of the 150+ tools are absent.
+- `kali` — `kalilinux/kali-rolling` + `kali-tools-top10`. Large, but the real toolset. Use this for real work: answer **yes** to the Kali prompt, or `HEXSTRIKE_TOOLSET=kali ./hexstrike-setup.sh`.
+
+### Environment overrides
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `HEXSTRIKE_DIR` | `~/hexstrike-ai` | Where to clone the source |
+| `HEXSTRIKE_DIR` | `~/hexstrike-ai` | Where to clone |
 | `HEXSTRIKE_PORT` | `8888` | Local port (still localhost-bound) |
-| `HEXSTRIKE_CONTAINER` | `hexstrike` | Container name |
-| `HEXSTRIKE_REPO` | upstream | Clone from a fork if you prefer |
-| `HEXSTRIKE_TOOLSET` | `minimal` | `minimal` (slim base) or `kali` (full toolset) |
+| `HEXSTRIKE_TOOLSET` | `minimal` | `minimal` or `kali` |
+| `OLLAMA_URL` | `http://localhost:11434` | Ollama server (your LAN box, e.g. `http://192.168.1.211:11434`) |
+| `OLLAMA_MODEL` | `qwen2.5:7b` | Model — must support tool calling |
+| `ASSUME_YES` | unset | `1` = accept every default, no prompts |
 
-Example:
+## Using it
+
+**Start an Ollama-driven session:**
 
 ```bash
-HEXSTRIKE_PORT=9999 ./install-hexstrike.sh
+~/run-hexstrike-ai.sh
+# or a bigger model for the night:
+OLLAMA_MODEL=qwen2.5:14b ~/run-hexstrike-ai.sh
 ```
 
-## Managing the container
+Inside `ollmcp`, commands start with `/` (type them at the `model❯` prompt, not in a sentence):
+- `/tools` — list and toggle the HexStrike tools. **A 7B model drowns in 150 tools** — enable only the handful you need per task.
+- `/model` — switch model. `/help` — full list. `/quit` — exit.
 
-From inside the clone (`~/hexstrike-ai`):
+Then just ask in plain English to scan/enumerate a target you own, and the model calls the tools.
+
+**Manage the server** (from `~/hexstrike-ai`):
 
 ```bash
-docker compose -f docker-compose.hexstrike.yml logs -f    # follow logs
-docker compose -f docker-compose.hexstrike.yml down       # stop + remove
-docker compose -f docker-compose.hexstrike.yml up -d      # start
+docker compose -f docker-compose.hexstrike.yml logs -f     # follow logs
+docker compose -f docker-compose.hexstrike.yml down        # stop + remove
+docker compose -f docker-compose.hexstrike.yml up -d       # start
 docker compose -f docker-compose.hexstrike.yml build --no-cache   # rebuild
 ```
 
-## Connecting an AI client
-
-After install, the script prints an MCP config block. It points your client at
-`http://127.0.0.1:8888` via the repo's `hexstrike_mcp.py` bridge. Install the
-bridge's Python deps on the client side:
+**Check the server is alive** (it has no web UI — `/` returns 404 by design):
 
 ```bash
-cd ~/hexstrike-ai
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt
+curl http://127.0.0.1:8888/health      # -> {"status": "healthy", ...}
 ```
+
+## Driving it from Claude Desktop / Cursor instead of Ollama
+
+HexStrike is any-MCP-client. To use it from an MCP client directly (not Ollama), point the client at the bridge:
+
+```json
+{
+  "mcpServers": {
+    "hexstrike": {
+      "command": "python3",
+      "args": ["/path/to/hexstrike-ai/hexstrike_mcp.py", "--server", "http://127.0.0.1:8888"]
+    }
+  }
+}
+```
+
+## Troubleshooting
+
+- **`ollmcp: not found`** — it installed to `~/.local/bin`, which isn't on PATH. Run `uv tool update-shell` and open a new terminal (or `export PATH="$HOME/.local/bin:$PATH"`). The generated launcher already searches common locations.
+- **`Error connecting to hexstrike: Connection closed` / "No Tools Available"** — the bridge crashed because `mcp` 2.x removed the `mcp.server.fastmcp` API the bridge uses. Fix the venv:
+  ```bash
+  ~/hexstrike-ai/.mcpvenv/bin/pip install "mcp>=1.2,<2"
+  ```
+  (Fresh runs of the current script already pin this.) Test the bridge directly — it should start and wait:
+  ```bash
+  ~/hexstrike-ai/.mcpvenv/bin/python ~/hexstrike-ai/hexstrike_mcp.py --server http://127.0.0.1:8888
+  ```
+  ollmcp's own logs are under `~/.config/ollmcp/logs/`.
+- **`429 Too Many Requests` pulling an image** — Docker Hub's anonymous pull limit, counted per IP; common behind Tor/VPN/shared NAT. `docker login` with a free account raises it, or build with Tor off. (The script builds from source, so this only affects the base-image pull.)
+- **`E: Unable to locate package <tool>`** — some tools (e.g. `nikto` on arm64 Debian) aren't in the repos. The build skips missing optional tools automatically; only the core build deps are mandatory.
+- **Ollama unreachable from the Mac** — make sure Ollama on the LAN box listens on `0.0.0.0` (set `OLLAMA_HOST=0.0.0.0` in its service), not just localhost.
 
 ## Notes
 
-- The script generates `Dockerfile.hexstrike` and `docker-compose.hexstrike.yml` inside the clone and builds from the real source. It pulls no pre-built HexStrike image.
-- Core Python deps (flask, fastmcp, selenium, etc.) are required; the heavy binary-analysis deps (angr, pwntools) are best-effort so a wheel failure can't break the build — the server still runs without them.
-- Likewise the extra apt security tools install best-effort: a package that doesn't exist on your arch/release (e.g. `nikto` isn't in Debian's repos on arm64 Macs) is skipped with a warning instead of aborting the build. Only the core build deps are mandatory.
-- Behind Tor/VPN, base-image or pip/apt fetches may be slow or occasionally blocked at the exit node. If a Docker Hub pull 429s, run `docker login` with a free account (raises the limit from the per-IP anonymous tier to your account), or build with Tor off.
-- This installer does not disable or weaken any safety control; it only restricts the network binding.
+- Not autonomous like PentAGI — it's a turn-by-turn tool-calling copilot. That's what HexStrike is.
+- The bridge venv is deliberately tiny (`requests` + `mcp<2`); the heavy server deps live only inside the Docker image.
+- This installer never weakens a safety control — it only restricts the network binding.
