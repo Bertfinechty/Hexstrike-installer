@@ -109,15 +109,21 @@ fetch_repo() {
 # Generate our own Dockerfile + compose (the repo has none)
 # ---------------------------------------------------------------------------
 write_build_files() {
-  local base apt_tools
+  local base core_apt opt_apt
   if [ "$TOOLSET" = "kali" ]; then
     base="kalilinux/kali-rolling"
-    apt_tools="kali-tools-top10 python3 python3-pip python3-venv git curl"
+    # Must-have build/runtime deps on the Kali base.
+    core_apt="build-essential python3-dev python3-pip python3-venv libffi-dev libssl-dev pkg-config git curl ca-certificates"
+    # Best-effort: the big metapackage of common tools.
+    opt_apt="kali-tools-top10"
     warn "TOOLSET=kali: large base image and toolset download ahead."
   else
     base="python:3.12-slim"
-    apt_tools="nmap dnsutils curl git whatweb nikto hydra john ca-certificates"
-    info "TOOLSET=minimal: slim base with a small common toolset. (Set HEXSTRIKE_TOOLSET=kali for the full 150+ tools.)"
+    # Must-have build/runtime deps — these exist in Debian main.
+    core_apt="build-essential python3-dev libffi-dev libssl-dev pkg-config git curl ca-certificates dnsutils nmap"
+    # Best-effort extras — some may be absent on a given arch/release; skipped if so.
+    opt_apt="whatweb hydra john"
+    info "TOOLSET=minimal: slim base + a few common tools. (Most of the 150+ tools are NOT here — use HEXSTRIKE_TOOLSET=kali for real work.)"
   fi
 
   info "Writing Dockerfile and docker-compose.yml into the clone ..."
@@ -130,10 +136,14 @@ ENV DEBIAN_FRONTEND=noninteractive \\
     HEXSTRIKE_HOST=0.0.0.0 \\
     HEXSTRIKE_PORT=8888
 
-# Build deps (for pwntools/angr etc.) + a baseline security toolset.
-RUN apt-get update && apt-get install -y --no-install-recommends \\
-    build-essential python3-dev libffi-dev libssl-dev pkg-config \\
-    ${apt_tools} \\
+# Core build/runtime deps MUST succeed; the extra security tools are installed
+# best-effort (a package missing on this arch/release is skipped, not fatal).
+RUN apt-get update \\
+ && apt-get install -y --no-install-recommends ${core_apt} \\
+ && for pkg in ${opt_apt}; do \\
+      apt-get install -y --no-install-recommends "\$pkg" \\
+        || echo "[!] optional package '\$pkg' not available here — skipping"; \\
+    done \\
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/hexstrike
