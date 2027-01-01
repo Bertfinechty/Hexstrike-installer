@@ -1,37 +1,40 @@
 #!/usr/bin/env bash
 #
-# install-hexstrike.sh — one-click installer for HexStrike AI (Docker-based)
+# install-hexstrike.sh — one-click Docker installer for HexStrike AI.
 #
 # Companion to pentagi-installer. Targets macOS and Debian/Kali.
-# Clones 0x4m4/hexstrike-ai and runs the MCP server in Docker, bound to
-# localhost ONLY.
+#
+# The official 0x4m4/hexstrike-ai repo ships NO Dockerfile — it's a plain
+# Python app. This installer therefore generates its own Dockerfile +
+# docker-compose.yml from the real source and builds locally. No third-party
+# image is pulled (so no Docker Hub rate-limit 429), and nothing runs from an
+# image you can't inspect.
 #
 # SECURITY NOTE — READ THIS:
-#   The HexStrike server has had critical, publicly reported vulnerabilities:
-#     * CVE-2025-35028  (CVSS 9.1) — command injection -> remote code
-#                        execution as root on the server host.
-#     * CVE-2026-90619 / 90620 — command injection + missing authentication
-#                        on the command endpoint.
-#   There is no confirmed upstream fix as of this writing. Therefore this
-#   installer:
-#     - binds the container to 127.0.0.1 only (never 0.0.0.0 / your LAN),
-#     - refuses to bind to a public interface,
-#     - reminds you to run it only on a throwaway VM you control.
-#   Do NOT expose port 8888 to your network or the internet.
+#   The HexStrike server has critical, publicly reported, unfixed issues:
+#     * CVE-2025-35028 (CVSS 9.1) — command injection -> RCE as root.
+#     * CVE-2026-90619 / 90620    — command injection + missing auth.
+#   Anyone who can reach the port effectively gets root on the host, so this
+#   installer maps the container to 127.0.0.1 ONLY — never your LAN. The
+#   server binds 0.0.0.0 *inside* the container; the host only exposes
+#   localhost. Run it ONLY inside a throwaway VM you control.
 #
-# Authorized use only. You are responsible for staying in scope.
+# Authorized testing only. Stay in scope.
 #
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# Config (override with env vars, e.g. HEXSTRIKE_PORT=9999 ./install-hexstrike.sh)
+# Config (override via env, e.g. HEXSTRIKE_PORT=9999 ./install-hexstrike.sh)
 # ---------------------------------------------------------------------------
 REPO_URL="${HEXSTRIKE_REPO:-https://github.com/0x4m4/hexstrike-ai.git}"
 INSTALL_DIR="${HEXSTRIKE_DIR:-$HOME/hexstrike-ai}"
-BIND_ADDR="127.0.0.1"                 # hard-coded localhost for safety
+BIND_ADDR="127.0.0.1"                         # hard-coded localhost on the host
 HEXSTRIKE_PORT="${HEXSTRIKE_PORT:-8888}"
 CONTAINER_NAME="${HEXSTRIKE_CONTAINER:-hexstrike}"
-IMAGE_NAME="hexstrike-ai:local"
+# TOOLSET=minimal -> python:slim base + a small common toolset (small, fast).
+# TOOLSET=kali    -> kalilinux/kali-rolling + kali-tools-top10 (big, but the
+#                    150+ tools HexStrike expects). Large download.
+TOOLSET="${HEXSTRIKE_TOOLSET:-minimal}"
 
 # ---------------------------------------------------------------------------
 # Pretty output
@@ -56,134 +59,162 @@ detect_os() {
           *debian*|*kali*|*ubuntu*) OS="debian" ;;
           *) OS="linux" ;;
         esac
-      else
-        OS="linux"
-      fi
-      ;;
-    *) die "Unsupported OS: $(uname -s). This installer covers macOS and Debian/Kali." ;;
+      else OS="linux"; fi ;;
+    *) die "Unsupported OS: $(uname -s). Covers macOS and Debian/Kali." ;;
   esac
   info "Detected platform: $OS"
 }
 
-# ---------------------------------------------------------------------------
-# Dependency checks
-# ---------------------------------------------------------------------------
 have() { command -v "$1" >/dev/null 2>&1; }
+
+check_git() {
+  have git || die "git is required (macOS: xcode-select --install ; Debian/Kali: sudo apt install -y git)."
+  ok "git is available."
+}
 
 check_docker() {
   if ! have docker; then
     err "Docker is not installed."
     case "$OS" in
-      macos)  warn "Install Docker Desktop: https://www.docker.com/products/docker-desktop/  (or: brew install --cask docker)" ;;
-      debian) warn "Install with: sudo apt update && sudo apt install -y docker.io  (then: sudo usermod -aG docker \$USER and re-login)" ;;
+      macos)  warn "Install Docker Desktop: https://www.docker.com/products/docker-desktop/ (or: brew install --cask docker)" ;;
+      debian) warn "Install: sudo apt update && sudo apt install -y docker.io docker-compose-plugin (then add yourself to the docker group and re-login)" ;;
       *)      warn "Install Docker Engine: https://docs.docker.com/engine/install/" ;;
     esac
-    die "Re-run this script once Docker is available."
+    die "Re-run once Docker is available."
   fi
-  if ! docker info >/dev/null 2>&1; then
-    case "$OS" in
-      macos) die "Docker is installed but not running. Start Docker Desktop and re-run." ;;
-      *)     die "Cannot talk to the Docker daemon. Start it (sudo systemctl start docker) or add your user to the 'docker' group, then re-run." ;;
-    esac
-  fi
-  ok "Docker is installed and running."
-}
-
-check_git() {
-  have git || die "git is required. Install it (macOS: xcode-select --install ; Debian/Kali: sudo apt install -y git) and re-run."
-  ok "git is available."
+  docker info >/dev/null 2>&1 || die "Docker is installed but the daemon isn't reachable. Start it and re-run."
+  # Prefer the compose plugin; fall back to legacy docker-compose.
+  if docker compose version >/dev/null 2>&1; then COMPOSE="docker compose"
+  elif have docker-compose;            then COMPOSE="docker-compose"
+  else die "Docker Compose not found. Install the compose plugin (Debian/Kali: sudo apt install -y docker-compose-plugin)."; fi
+  ok "Docker and Compose are ready ($COMPOSE)."
 }
 
 # ---------------------------------------------------------------------------
-# Clone / update the repo
+# Clone / update
 # ---------------------------------------------------------------------------
 fetch_repo() {
   if [ -d "$INSTALL_DIR/.git" ]; then
     info "Updating existing checkout in $INSTALL_DIR ..."
-    git -C "$INSTALL_DIR" pull --ff-only || warn "Could not fast-forward; leaving existing checkout as-is."
+    git -C "$INSTALL_DIR" pull --ff-only || warn "Could not fast-forward; using existing checkout."
   else
     info "Cloning $REPO_URL -> $INSTALL_DIR ..."
     git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
   fi
+  [ -f "$INSTALL_DIR/hexstrike_server.py" ] || die "hexstrike_server.py not found — unexpected repo layout."
   ok "Source is in $INSTALL_DIR"
 }
 
 # ---------------------------------------------------------------------------
-# Build the image
+# Generate our own Dockerfile + compose (the repo has none)
 # ---------------------------------------------------------------------------
-build_image() {
-  if [ -f "$INSTALL_DIR/Dockerfile" ]; then
-    info "Building Docker image from the repo's Dockerfile (this pulls in the bundled security tools; it can take a while)..."
-    docker build -t "$IMAGE_NAME" "$INSTALL_DIR"
-    ok "Built image: $IMAGE_NAME"
+write_build_files() {
+  local base apt_tools
+  if [ "$TOOLSET" = "kali" ]; then
+    base="kalilinux/kali-rolling"
+    apt_tools="kali-tools-top10 python3 python3-pip python3-venv git curl"
+    warn "TOOLSET=kali: large base image and toolset download ahead."
   else
-    warn "No Dockerfile found in the repo."
-    warn "Falling back to the published image dennisleetw/hexstrike-ai:latest (third-party; verify you trust it)."
-    IMAGE_NAME="dennisleetw/hexstrike-ai:latest"
-    docker pull "$IMAGE_NAME"
+    base="python:3.12-slim"
+    apt_tools="nmap dnsutils curl git whatweb nikto hydra john ca-certificates"
+    info "TOOLSET=minimal: slim base with a small common toolset. (Set HEXSTRIKE_TOOLSET=kali for the full 150+ tools.)"
   fi
+
+  info "Writing Dockerfile and docker-compose.yml into the clone ..."
+  cat > "$INSTALL_DIR/Dockerfile.hexstrike" <<EOF
+# Generated by install-hexstrike.sh — builds HexStrike from source.
+FROM ${base}
+
+ENV DEBIAN_FRONTEND=noninteractive \\
+    PIP_NO_CACHE_DIR=1 \\
+    HEXSTRIKE_HOST=0.0.0.0 \\
+    HEXSTRIKE_PORT=8888
+
+# Build deps (for pwntools/angr etc.) + a baseline security toolset.
+RUN apt-get update && apt-get install -y --no-install-recommends \\
+    build-essential python3-dev libffi-dev libssl-dev pkg-config \\
+    ${apt_tools} \\
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/hexstrike
+COPY . /opt/hexstrike
+
+# Core deps the server imports at startup — MUST succeed.
+RUN python3 -m pip install --break-system-packages --no-cache-dir \\
+    "flask>=2.3,<4" "requests>=2.31,<3" "psutil>=5.9,<6" "fastmcp>=0.2,<1" \\
+    "beautifulsoup4>=4.12,<5" "selenium>=4.15,<5" "webdriver-manager>=4,<5" \\
+    "aiohttp>=3.8,<4" "mitmproxy>=9,<11"
+
+# Heavy binary-analysis deps — best-effort so the build never breaks on them.
+RUN python3 -m pip install --break-system-packages --no-cache-dir \\
+    "pwntools>=4.10,<5" "angr>=9.2,<10" "bcrypt==4.0.1" \\
+ || echo "[!] Skipped heavy binary-analysis deps (angr/pwntools) — server still runs."
+
+EXPOSE 8888
+CMD ["python3", "hexstrike_server.py"]
+EOF
+
+  cat > "$INSTALL_DIR/docker-compose.hexstrike.yml" <<EOF
+# Generated by install-hexstrike.sh
+services:
+  hexstrike:
+    build:
+      context: .
+      dockerfile: Dockerfile.hexstrike
+    image: hexstrike-ai:local
+    container_name: ${CONTAINER_NAME}
+    restart: unless-stopped
+    environment:
+      HEXSTRIKE_HOST: "0.0.0.0"     # bind inside the container only
+      HEXSTRIKE_PORT: "8888"
+    ports:
+      - "${BIND_ADDR}:${HEXSTRIKE_PORT}:8888"   # host side: localhost ONLY
+EOF
+  ok "Build files written (Dockerfile.hexstrike, docker-compose.hexstrike.yml)."
 }
 
 # ---------------------------------------------------------------------------
-# Run the container, localhost-bound
+# Build + run
 # ---------------------------------------------------------------------------
-run_container() {
-  # Remove any previous container with the same name.
-  if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
-    info "Removing previous container '$CONTAINER_NAME' ..."
-    docker rm -f "$CONTAINER_NAME" >/dev/null
-  fi
-
-  info "Starting HexStrike, bound to ${BIND_ADDR}:${HEXSTRIKE_PORT} (localhost only)..."
-  docker run -d \
-    --name "$CONTAINER_NAME" \
-    --restart unless-stopped \
-    -p "${BIND_ADDR}:${HEXSTRIKE_PORT}:8888" \
-    "$IMAGE_NAME"
-
+build_and_run() {
+  cd "$INSTALL_DIR"
+  info "Building the image from source (first run can take several minutes)..."
+  $COMPOSE -f docker-compose.hexstrike.yml build
+  info "Starting HexStrike on ${BIND_ADDR}:${HEXSTRIKE_PORT} (localhost only)..."
+  $COMPOSE -f docker-compose.hexstrike.yml up -d
   sleep 2
   if docker ps --format '{{.Names}}' | grep -qx "$CONTAINER_NAME"; then
     ok "HexStrike is running."
   else
-    err "Container exited. Recent logs:"
-    docker logs --tail 40 "$CONTAINER_NAME" || true
+    err "Container is not running. Recent logs:"
+    $COMPOSE -f docker-compose.hexstrike.yml logs --tail 40 || true
     die "Startup failed — see logs above."
   fi
 }
 
-# ---------------------------------------------------------------------------
-# MCP client config snippet
-# ---------------------------------------------------------------------------
 print_mcp_config() {
   cat <<EOF
 
-${c_cyn}MCP client config${c_reset} — point your AI client (Claude Desktop, Cursor, VS Code, etc.)
-at the local server. The MCP bridge script lives in the repo:
+${c_cyn}MCP client config${c_reset} — point your AI client at the local server via the
+repo's bridge script:
 
   {
     "mcpServers": {
       "hexstrike": {
         "command": "python3",
-        "args": [
-          "$INSTALL_DIR/hexstrike_mcp.py",
-          "--server",
-          "http://${BIND_ADDR}:${HEXSTRIKE_PORT}"
-        ]
+        "args": ["$INSTALL_DIR/hexstrike_mcp.py", "--server", "http://${BIND_ADDR}:${HEXSTRIKE_PORT}"]
       }
     }
   }
 
-(The bridge needs Python 3 and the repo's requirements on the client side:
-   cd "$INSTALL_DIR" && python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt )
+Install the bridge's deps on the client side:
+  cd "$INSTALL_DIR" && python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
 EOF
 }
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 main() {
   printf '%s\n' "==============================================================="
-  printf '%s\n' "  HexStrike AI installer (Docker, localhost-bound)"
+  printf '%s\n' "  HexStrike AI installer (Docker, built from source, localhost)"
   printf '%s\n' "==============================================================="
   warn "HexStrike's server has critical unpatched CVEs (RCE as root, missing auth)."
   warn "This installer keeps it on 127.0.0.1. Run it ONLY on a VM you control."
@@ -193,20 +224,20 @@ main() {
   check_git
   check_docker
   fetch_repo
-  build_image
-  run_container
+  write_build_files
+  build_and_run
 
-  printf '\n'
-  ok "Done."
-  info "Server:   http://${BIND_ADDR}:${HEXSTRIKE_PORT}"
-  info "Logs:     docker logs -f ${CONTAINER_NAME}"
-  info "Stop:     docker stop ${CONTAINER_NAME}"
-  info "Start:    docker start ${CONTAINER_NAME}"
-  info "Remove:   docker rm -f ${CONTAINER_NAME}"
+  printf '\n'; ok "Done."
+  local C="$COMPOSE -f docker-compose.hexstrike.yml"
+  info "Server:  http://${BIND_ADDR}:${HEXSTRIKE_PORT}"
+  info "Logs:    (cd $INSTALL_DIR && $C logs -f)"
+  info "Stop:    (cd $INSTALL_DIR && $C down)"
+  info "Start:   (cd $INSTALL_DIR && $C up -d)"
+  info "Rebuild: (cd $INSTALL_DIR && $C build --no-cache)"
   print_mcp_config
   printf '\n'
-  warn "Reminder: do not expose port ${HEXSTRIKE_PORT} beyond localhost. If you need"
-  warn "remote access, use an SSH tunnel (ssh -L ${HEXSTRIKE_PORT}:127.0.0.1:${HEXSTRIKE_PORT} you@vm)."
+  warn "Do not expose port ${HEXSTRIKE_PORT} beyond localhost. For remote use:"
+  warn "  ssh -L ${HEXSTRIKE_PORT}:127.0.0.1:${HEXSTRIKE_PORT} you@your-vm"
 }
 
 main "$@"
