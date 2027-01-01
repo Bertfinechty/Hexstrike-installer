@@ -61,6 +61,34 @@ prompt_val() {  # prompt_val "Label" "default" -> echoes chosen value
 }
 
 # ---------------------------------------------------------------------------
+# Package-install helpers (auto-install missing requirements, with consent)
+# ---------------------------------------------------------------------------
+SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo"
+APT_UPDATED=0
+apt_get() {  # apt_get pkg...   (updates the index once per run)
+  if [ "$APT_UPDATED" != "1" ]; then $SUDO apt-get update && APT_UPDATED=1; fi
+  $SUDO apt-get install -y "$@"
+}
+pkg_mgr() {
+  if have apt-get; then echo apt
+  elif [ "${OS:-}" = "macos" ] && have brew; then echo brew
+  else echo none; fi
+}
+ensure_pkg() {  # ensure_pkg <cmd> <friendly> <pkg...>   (pkg names for apt; brew uses the first)
+  local cmd="$1" name="$2"; shift 2
+  if have "$cmd"; then ok "$name found."; return 0; fi
+  warn "$name is not installed."
+  ask "Install $name now?" Y || die "$name is required — install it and re-run."
+  case "$(pkg_mgr)" in
+    apt)  apt_get "$@" ;;
+    brew) brew install "$1" ;;
+    none) die "No package manager available to install $name automatically. Install it and re-run." ;;
+  esac
+  have "$cmd" || die "$name still not found after attempting install."
+  ok "$name installed."
+}
+
+# ---------------------------------------------------------------------------
 # Intro
 # ---------------------------------------------------------------------------
 hr
