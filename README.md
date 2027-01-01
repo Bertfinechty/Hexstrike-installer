@@ -54,8 +54,11 @@ HexStrike server     ← Docker container, 127.0.0.1:8888
 
 ### Toolset (`HEXSTRIKE_TOOLSET`)
 
-- `minimal` (default) — `python:3.12-slim` + a few common tools (nmap, nikto-where-available, hydra, john). Small/fast; most of the 150+ tools are absent.
-- `kali` — `kalilinux/kali-rolling` + `kali-tools-top10`. Large, but the real toolset. Use this for real work: answer **yes** to the Kali prompt, or `HEXSTRIKE_TOOLSET=kali ./hexstrike-setup.sh`.
+- `all` (**default**) — `kalilinux/kali-rolling` + the full set of `kali-tools-*` category metapackages (information-gathering, vulnerability, web, database, passwords, reverse-engineering, exploitation, sniffing-spoofing, post-exploitation, forensics, fuzzing, crypto-stego). This is the 150+ tools HexStrike expects. **Multi-GB image; first build can take 20+ minutes.**
+- `top10` — Kali base + `kali-tools-top10` only. Much smaller. `HEXSTRIKE_TOOLSET=top10 ./hexstrike-setup.sh`.
+- `minimal` — `python:3.12-slim` + a few common tools (nmap, hydra, john). Smallest/fastest; most tools absent. `HEXSTRIKE_TOOLSET=minimal ./hexstrike-setup.sh`.
+
+The Kali metapackages install with their recommended members (no `--no-install-recommends`), and any package unavailable on your arch is skipped rather than failing the build.
 
 ### Environment overrides
 
@@ -63,7 +66,7 @@ HexStrike server     ← Docker container, 127.0.0.1:8888
 |---|---|---|
 | `HEXSTRIKE_DIR` | `~/hexstrike-ai` | Where to clone |
 | `HEXSTRIKE_PORT` | `8888` | Local port (still localhost-bound) |
-| `HEXSTRIKE_TOOLSET` | `minimal` | `minimal` or `kali` |
+| `HEXSTRIKE_TOOLSET` | `all` | `all`, `top10`, or `minimal` |
 | `OLLAMA_URL` | `http://localhost:11434` | Ollama server (your LAN box, e.g. `http://192.168.1.211:11434`) |
 | `OLLAMA_MODEL` | `qwen2.5:7b` | Model — must support tool calling |
 | `ASSUME_YES` | unset | `1` = accept every default, no prompts |
